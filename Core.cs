@@ -39,12 +39,6 @@ namespace Milkman
       return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
     }
 
-    // Codex auth.json 的 last_refresh 是 RFC3339 字符串（例: 2026-10-29T03:42:15.411646300Z）
-    public static string NowRfc3339()
-    {
-      return DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff", CultureInfo.InvariantCulture) + "00Z";
-    }
-
   }
 
   static class NativeMethods
@@ -108,9 +102,6 @@ namespace Milkman
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     public static extern int GetWindowLong(IntPtr hWnd, int index);
-
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
-    public static extern bool MoveFileEx(string source, string target, int flags);
   }
 
   class OpenCodeAccountConfig
@@ -137,6 +128,7 @@ namespace Milkman
     public int RefreshSeconds = 60;
     // 留空 = %USERPROFILE%\.codex\auth.json；填了只认填的那一份（可以指向 WSL 里的路径）
     public string ChatGptAuthPath = "";
+    public string DshCredentialsPath = ""; // 留空按用户目录发现；可指定 WSL 路径
     public List<OpenCodeAccountConfig> OpenCodeAccounts = new List<OpenCodeAccountConfig>();
     public CommandCodeConfig CommandCode; // null = 未订阅, 整块隐藏
 
@@ -176,7 +168,7 @@ namespace Milkman
       {
         string dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        // 配置文件是给人读和手改的，用缩进格式；凭据文件仍用紧凑格式。
+        // 配置文件是给人读和手改的，用缩进格式。
         // 先写临时文件再替换，避免写盘中途失败把配置截断成半截 JSON。
         string temp = path + ".tmp";
         File.WriteAllText(temp, Json.SerializeIndented(ToDictionary()), new UTF8Encoding(false));
@@ -210,6 +202,8 @@ namespace Milkman
       if (cfg.RefreshSeconds <= 0 || cfg.RefreshSeconds > int.MaxValue / 1000) cfg.RefreshSeconds = 60;
       if (d.TryGetValue("ChatGptAuthPath", out value) && value != null)
         cfg.ChatGptAuthPath = Convert.ToString(value, CultureInfo.InvariantCulture);
+      if (d.TryGetValue("DshCredentialsPath", out value) && value is string)
+        cfg.DshCredentialsPath = (string)value;
       if (d.TryGetValue("OpenCodeAccounts", out value))
       {
         if (value != null)
@@ -262,7 +256,8 @@ namespace Milkman
       // 顺序按「人改的频率」排：账户与密钥在前，程序自动维护的窗口状态在后
       return new Dictionary<string, object> {
         { "OpenCodeAccounts", accounts }, { "CommandCode", commandCode },
-        { "ChatGptAuthPath", ChatGptAuthPath }, { "RefreshSeconds", RefreshSeconds },
+        { "ChatGptAuthPath", ChatGptAuthPath }, { "DshCredentialsPath", DshCredentialsPath },
+        { "RefreshSeconds", RefreshSeconds },
         { "Docked", Docked }, { "Monitor", Monitor }, { "OffsetX", OffsetX }, { "OffsetY", OffsetY }
       };
     }
@@ -296,6 +291,7 @@ namespace Milkman
     public readonly IList<UsageWindow> Windows;
     public string Error;
     public DateTime LastSuccess;
+    public string WaitingFor; // 被拒绝或已过期的访问令牌指纹；只在原应用换发后恢复
 
     public FetchResult(bool fixedWindows = false)
     {
@@ -303,23 +299,207 @@ namespace Milkman
     }
   }
 
+  // 只在一次发现/请求期间持有访问令牌。浮窗只留账号标识与失败令牌的指纹。
+  sealed class GptAccount
+  {
+    public string Owner, Label, AccountId, Access, Fingerprint, Error;
+    public long Expires = long.MaxValue;
+    string userId;
+    public bool Expired { get { return Expires <= Program.NowUnixMs(); } }
+    public string Key
+    {
+      get
+      {
+        if (Error != null) return "error:" + Owner;
+        // 团队里多个成员可能共用 workspace ID，不能把各自的用量合到同一行。
+        return string.IsNullOrEmpty(AccountId) ? "token:" + Fingerprint : "account:" + AccountId + ":" + userId;
+      }
+    }
+
+    // 未验签的 JWT 只用于跳过已过期请求和识别重复账号；认证由用量端点完成。
+    void Identify()
+    {
+      if (string.IsNullOrWhiteSpace(Access)) throw new FormatException();
+      using (var sha = System.Security.Cryptography.SHA256.Create())
+        Fingerprint = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(Access)));
+      var parts = Access.Split('.');
+      if (parts.Length != 3) return;
+      try
+      {
+        string data = parts[1].Replace('-', '+').Replace('_', '/');
+        data = data.PadRight((data.Length + 3) / 4 * 4, '=');
+        var claims = Json.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(data))) as Dictionary<string, object>;
+        object value;
+        if (claims == null) return;
+        if (claims.TryGetValue("https://api.openai.com/auth", out value))
+        {
+          var auth = value as Dictionary<string, object>;
+          if (auth != null && string.IsNullOrEmpty(AccountId) && auth.TryGetValue("chatgpt_account_id", out value)) AccountId = value as string;
+          if (auth != null && auth.TryGetValue("chatgpt_user_id", out value)) userId = value as string;
+        }
+        if (string.IsNullOrEmpty(userId) && claims.TryGetValue("sub", out value)) userId = value as string;
+        long seconds;
+        if (claims.TryGetValue("exp", out value) && long.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), out seconds)
+          && seconds <= long.MaxValue / 1000) Expires = Math.Min(Expires, Math.Max(0, seconds) * 1000);
+      }
+      catch (FormatException) { } // 非 JWT 的不透明访问令牌
+    }
+
+    public static List<GptAccount> Discover(Config cfg)
+    {
+      string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+      string cli = string.IsNullOrEmpty(cfg.ChatGptAuthPath) ? Path.Combine(home, ".codex", "auth.json") : cfg.ChatGptAuthPath;
+      var paths = new List<string>();
+      if (!string.IsNullOrEmpty(cfg.DshCredentialsPath)) paths.Add(cfg.DshCredentialsPath);
+      else
+      {
+        // 复用已指定的 WSL 主目录，不为探测账号而启动别的发行版。
+        string local = Path.Combine(home, ".dsh", ".credentials.yaml");
+        if (cli.EndsWith(@"\.codex\auth.json", StringComparison.OrdinalIgnoreCase))
+        {
+          string sibling = cli.Substring(0, cli.Length - @"\.codex\auth.json".Length) + @"\.dsh\.credentials.yaml";
+          if (!string.Equals(sibling, local, StringComparison.OrdinalIgnoreCase)) paths.Add(sibling);
+        }
+        paths.Add(local);
+      }
+      var accounts = new List<GptAccount>();
+      foreach (string path in paths) ReadSource(accounts, path, "DSH");
+      ReadSource(accounts, cli, "Codex");
+      return accounts;
+    }
+
+    static void ReadSource(List<GptAccount> accounts, string path, string owner)
+    {
+      try
+      {
+        if (!File.Exists(path)) return;
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var reader = new StreamReader(file, Encoding.UTF8))
+        {
+          if (file.Length > 2 * 1024 * 1024) throw new FormatException();
+          if (owner == "DSH")
+          {
+            foreach (var account in ReadDsh(reader)) Add(accounts, account);
+          }
+          else
+          {
+            var root = Json.Parse(reader.ReadToEnd()) as Dictionary<string, object>;
+            object value;
+            if (root == null || !root.TryGetValue("tokens", out value) || value == null) return;
+            var tokens = value as Dictionary<string, object>;
+            if (tokens == null || !tokens.TryGetValue("access_token", out value)) throw new FormatException();
+            var account = new GptAccount { Owner = owner, Label = owner, Access = value as string };
+            if (tokens.TryGetValue("account_id", out value)) account.AccountId = value as string;
+            Add(accounts, account);
+          }
+        }
+      }
+      catch (Exception)
+      {
+        // 文件可能正在被替换；不要把解析异常中的凭据内容送到 UI。
+        if (!accounts.Exists(a => a.Error != null && a.Owner == owner))
+          accounts.Add(new GptAccount { Owner = owner, Label = owner, Error = owner + " 凭据读取失败" });
+      }
+    }
+
+    static void Add(List<GptAccount> accounts, GptAccount account)
+    {
+      account.Identify();
+      int index = accounts.FindIndex(a => a.Key == account.Key || a.Fingerprint == account.Fingerprint);
+      if (index < 0) accounts.Add(account);
+      else if (accounts[index].Expired && !account.Expired)
+      {
+        account.Label = accounts[index].Label;
+        accounts[index] = account;
+      }
+    }
+
+    // 仅识别 DSH 写出的 v1 块格式。严格限定 records → 插件 → payload → accounts，
+    // 不解析 refs、其他插件、别名或任意 YAML 标签，避免把其他密钥当成 Codex 令牌。
+    static IEnumerable<GptAccount> ReadDsh(TextReader reader)
+    {
+      bool records = false, plugin = false, grant = false, payload = false, list = false, credential = false;
+      bool version = false, oauth = false;
+      GptAccount account = null;
+      string line;
+      while ((line = reader.ReadLine()) != null)
+      {
+        string text = line.TrimStart(' ');
+        if (text.Length == 0 || text[0] == '#') continue;
+        int indent = line.Length - text.Length;
+        if (list && indent <= 6) break;
+        if (indent == 0) { records = text == "records:"; plugin = payload = false; }
+        else if (records && indent == 2) { plugin = text == "codex-subscription/accounts:"; grant = payload = false; }
+        else if (plugin && indent == 4)
+        {
+          if (text == "kind: grant") grant = true;
+          payload = text == "payload:";
+          version = false;
+        }
+        else if (payload && indent == 6)
+        {
+          if (text == "version: 1") version = true;
+          list = text == "accounts:";
+          if (list && !(grant && version)) throw new FormatException();
+        }
+        else if (list && indent == 8)
+        {
+          if (!text.StartsWith("- ", StringComparison.Ordinal)) throw new FormatException();
+          if (account != null && !oauth) throw new FormatException();
+          if (account != null) yield return account;
+          account = new GptAccount { Owner = "DSH" };
+          credential = oauth = false;
+          text = text.Substring(2);
+          indent = 10;
+        }
+        if (account == null) continue;
+        if (indent == 10) credential = text == "credential:";
+        int colon = text.IndexOf(':');
+        if (colon <= 0) continue;
+        string key = text.Substring(0, colon);
+        if (indent == 10 && key == "label") account.Label = Scalar(text.Substring(colon + 1));
+        if (!credential || indent != 12) continue;
+        if (key == "type") oauth = Scalar(text.Substring(colon + 1)) == "oauth";
+        if (key == "access") account.Access = Scalar(text.Substring(colon + 1));
+        if (key == "accountId") account.AccountId = Scalar(text.Substring(colon + 1));
+        if (key == "expires" && !long.TryParse(Scalar(text.Substring(colon + 1)), out account.Expires)) throw new FormatException();
+      }
+      if (account != null && oauth) yield return account;
+      else if (list) throw new FormatException();
+    }
+
+    static string Scalar(string value)
+    {
+      value = value.Trim();
+      if (value.StartsWith("\"")) return (string)Json.Parse(value);
+      if (value.Length >= 2 && value[0] == '\'' && value[value.Length - 1] == '\'') return value.Substring(1, value.Length - 2).Replace("''", "'");
+      if (value.Length == 0 || "|>!&*[{".IndexOf(value[0]) >= 0) throw new FormatException();
+      return value;
+    }
+  }
+
   class DataFetcher
   {
     const string WhamUrl = "https://chatgpt.com/backend-api/wham/usage";
-    const string TokenUrl = "https://auth.openai.com/oauth/token";
-    const string CodexClientId = "app_EMoamEEZ73f0CkXaXp7hrann";
     const string GoUsageUrl = "https://opencode.ai/zen/go/v1/usage";
     const string CcCreditsUrl = "https://api.commandcode.ai/alpha/billing/credits";
     const string CcSubscriptionsUrl = "https://api.commandcode.ai/alpha/billing/subscriptions";
     // Cloudflare 1010: opencode.ai 按浏览器签名拦截, 需浏览器 UA
     const string BrowserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
-    public FetchResult FetchGpt(string authPath)
+    public FetchResult FetchGpt(GptAccount account, Func<GptAccount, string> getUsage = null)
     {
       var result = new FetchResult();
       try
       {
-        FetchGptCore(result, authPath, GetWhamUsage, RequestTokenRefresh);
+        string body = account.Expired ? null : (getUsage ?? GetWhamUsage)(account);
+        if (body == null)
+        {
+          result.Error = "等待 " + account.Owner + " 更新凭据";
+          result.WaitingFor = account.Fingerprint;
+          return result;
+        }
+        ParseWham(result, body);
         result.LastSuccess = DateTime.Now;
       }
       catch (Exception e) { result.Error = Short(e.Message); }
@@ -345,184 +525,6 @@ namespace Milkman
     }
 
     // ---------------- ChatGPT ----------------
-    void FetchGptCore(FetchResult result, string authPath,
-      Func<string, string> getUsage, Func<string, string> requestRefresh)
-    {
-      // 留空走 Windows 侧默认位置；显式路径不回退到其他凭据。
-      if (string.IsNullOrEmpty(authPath))
-        authPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "auth.json");
-      if (!File.Exists(authPath)) throw new Exception("auth 文件不存在: " + authPath);
-      authPath = Path.GetFullPath(authPath);
-      string access = ReadAccessToken(File.ReadAllText(authPath, Encoding.UTF8));
-      string resp = getUsage(access);
-      if (resp == null)
-      {
-        // CLI 可能已在首次请求期间刷新；先复用磁盘里的新 access token。
-        string current = File.ReadAllText(authPath, Encoding.UTF8);
-        string latest = ReadAccessToken(current);
-        if (latest != access) resp = getUsage(latest);
-        if (resp == null)
-        {
-          string refreshed = RefreshGptFile(authPath, current, requestRefresh);
-          resp = getUsage(refreshed);
-          if (resp == null) throw new Exception("wham/usage 刷新后仍拒绝");
-        }
-      }
-      ParseWham(result, resp);
-    }
-
-    static string ReadAccessToken(string json)
-    {
-      var dict = Json.Parse(json) as Dictionary<string, object>;
-      string access = Text(Map(dict, "tokens"), "access_token");
-      if (access.Length == 0) throw new Exception("codex auth.json 无 access_token");
-      return access;
-    }
-
-    static string RefreshGptFile(string authPath, string current, Func<string, string> requestRefresh)
-    {
-      var dict = Json.Parse(current) as Dictionary<string, object>;
-      var tokens = Map(dict, "tokens");
-      string refresh = Text(tokens, "refresh_token");
-      if (refresh.Length == 0) throw new Exception("codex auth.json 无 refresh_token");
-      string temp = Path.Combine(Path.GetDirectoryName(authPath), ".milkman-auth-" + Guid.NewGuid().ToString("N") + ".tmp");
-      bool wsl = temp.StartsWith(@"\\wsl.localhost\", StringComparison.OrdinalIgnoreCase)
-        || temp.StartsWith(@"\\wsl$\", StringComparison.OrdinalIgnoreCase);
-      try
-      {
-        // 先确认能创建私有暂存文件，再消耗一次性 refresh_token。
-        PrepareAuthFile(temp, wsl);
-        CheckAuthUnchanged(authPath, current);
-        TokenRefresh refreshed = ParseRefresh(requestRefresh(refresh));
-        ApplyRefresh(tokens, refreshed);
-        dict["last_refresh"] = Program.NowRfc3339();
-        using (var file = new FileStream(temp, FileMode.Open, FileAccess.Write, FileShare.None))
-        {
-          byte[] bytes = Encoding.UTF8.GetBytes(Json.Serialize(dict));
-          file.Write(bytes, 0, bytes.Length);
-          file.Flush(true);
-        }
-        // 写完临时文件后再确认一次：若磁盘在刷新期间被别的进程改过，说明另一次刷新
-        // 已经拿走了最新的 refresh_token。此时**不覆盖**对方的写入（覆盖可能冲掉它刚
-        // 轮换出的有效 RT），直接用本次拿到的 access_token 完成请求即可；
-        // 直接失败会让用户在一次可用的会话里看到错误。
-        if (!AuthUnchanged(authPath, current)) return refreshed.Access;
-        // WSL 不支持 ReplaceFileW；同目录 Rename Overwrite 不允许退化成复制。
-        if (wsl)
-        {
-          if (!NativeMethods.MoveFileEx(temp, authPath, 1)) // MOVEFILE_REPLACE_EXISTING
-            throw new System.ComponentModel.Win32Exception();
-        }
-        else File.Replace(temp, authPath, null);
-        return refreshed.Access;
-      }
-      finally
-      {
-        try { File.Delete(temp); } catch { }
-      }
-    }
-
-    static bool AuthUnchanged(string path, string expected)
-    {
-      try { return string.Equals(File.ReadAllText(path, Encoding.UTF8), expected, StringComparison.Ordinal); }
-      catch { return false; }
-    }
-
-    static void CheckAuthUnchanged(string path, string expected)
-    {
-      if (!AuthUnchanged(path, expected)) throw new IOException("Codex 凭据已变更，请重试");
-    }
-
-    static void PrepareAuthFile(string path, bool wsl)
-    {
-      if (!wsl)
-      {
-        var acl = new System.Security.AccessControl.FileSecurity();
-        acl.SetAccessRuleProtection(true, false);
-        using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
-          acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(identity.User,
-            System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
-        using (new FileStream(path, FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.FullControl,
-          FileShare.None, 4096, FileOptions.None, acl)) { }
-        return;
-      }
-      // UNC 新文件继承发行版 umask，先创建空文件，再用同一发行版收紧权限。
-      string[] parts = path.Substring(2).Split(new[] { '\\' }, 3);
-      if (parts.Length != 3 || Array.Exists(parts[1].ToCharArray(), c => char.IsWhiteSpace(c) || c == '"'))
-        throw new IOException("无法保护 WSL 凭据临时文件");
-      using (new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
-      var start = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "wsl.exe"),
-        "--distribution " + parts[1] + " --exec /usr/bin/xargs -0 /bin/chmod 600 --");
-      start.UseShellExecute = false;
-      start.WorkingDirectory = Environment.SystemDirectory;
-      start.CreateNoWindow = true;
-      start.RedirectStandardInput = true;
-      using (var process = System.Diagnostics.Process.Start(start))
-      {
-        // NUL 分隔传路径，保留空格和非 ASCII 字符、不经过 shell。
-        byte[] bytes = Encoding.UTF8.GetBytes("/" + parts[2].Replace('\\', '/') + "\0");
-        var input = process.StandardInput.BaseStream;
-        input.Write(bytes, 0, bytes.Length);
-        input.Dispose();
-        if (!process.WaitForExit(15000))
-        {
-          try { process.Kill(); } catch (InvalidOperationException) { }
-          throw new IOException("设置 WSL 凭据临时文件权限超时");
-        }
-        if (process.ExitCode != 0) throw new IOException("无法保护 WSL 凭据临时文件");
-      }
-    }
-
-    // 刷新响应里的 token 是成对轮换的：refresh_token 一次性，服务端换发新的一枚。
-    // 只写回 access_token 会把作废的 refresh_token 留在 auth.json 里，下次刷新被 reused 拒绝。
-    sealed class TokenRefresh
-    {
-      public string Access = "";
-      public string Refresh = "";
-      public string IdToken = "";
-    }
-
-    static string RequestTokenRefresh(string refreshToken)
-    {
-      var body = "client_id=" + CodexClientId + "&grant_type=refresh_token&refresh_token=" + Uri.EscapeDataString(refreshToken);
-      return HttpPostForm(TokenUrl, body);
-    }
-
-    static TokenRefresh ParseRefresh(string text)
-    {
-      // 非 JSON（例如 Cloudflare 拦截页）也归到解析失败，不把语法制式异常抛给 UI
-      Dictionary<string, object> d = null;
-      try { d = Json.Parse(text) as Dictionary<string, object>; }
-      catch { }
-      if (d == null) throw new Exception("刷新失败: 响应无法解析");
-      // 刷新可能返回 refresh_token_expired / reused / invalidated 等错误码
-      string error = RefreshError(d);
-      if (error.Length > 0) throw new Exception("刷新失败: " + error);
-      var refreshed = new TokenRefresh();
-      refreshed.Access = Text(d, "access_token");
-      refreshed.Refresh = Text(d, "refresh_token");
-      refreshed.IdToken = Text(d, "id_token");
-      if (string.IsNullOrEmpty(refreshed.Access)) throw new Exception("刷新失败: 响应无 access_token");
-      return refreshed;
-    }
-
-    // error 可能是字符串，也可能是 {code, message} 对象（reused/expired 都在 code 里）
-    static string RefreshError(Dictionary<string, object> d)
-    {
-      var detail = Map(d, "error");
-      if (detail == null) return Text(d, "error");
-      string code = Text(detail, "code");
-      return code.Length > 0 ? code : Text(detail, "message");
-    }
-
-    // 只覆盖响应里确实带回来的字段，缺省的保持原值
-    static void ApplyRefresh(Dictionary<string, object> tokens, TokenRefresh refreshed)
-    {
-      tokens["access_token"] = refreshed.Access;
-      if (!string.IsNullOrEmpty(refreshed.Refresh)) tokens["refresh_token"] = refreshed.Refresh;
-      if (!string.IsNullOrEmpty(refreshed.IdToken)) tokens["id_token"] = refreshed.IdToken;
-    }
-
     void ParseWham(FetchResult result, string resp)
     {
       var d = Json.Parse(resp) as Dictionary<string, object>;
@@ -805,11 +807,14 @@ namespace Milkman
     }
 
     // ---------------- HTTP ----------------
-    // 只有 401 进入 OAuth 刷新；限流和其他失败交给当前来源的错误状态。
-    static string GetWhamUsage(string bearer)
+    // 401 等待原应用更新；限流和其他失败交给当前行的手动重试。
+    static string GetWhamUsage(GptAccount account)
     {
-      string body; int status;
-      HttpGetWithStatus(WhamUrl, bearer, out body, out status);
+      var req = CreateRequest(WhamUrl, account.Access);
+      req.AllowAutoRedirect = false;
+      if (!string.IsNullOrEmpty(account.AccountId)) req.Headers["ChatGPT-Account-Id"] = account.AccountId;
+      int status;
+      string body = ReadResponse(req, out status);
       return WhamResponse(body, status);
     }
 
@@ -820,10 +825,10 @@ namespace Milkman
       return body;
     }
 
-    static HttpWebRequest CreateRequest(string url, string method, string bearer)
+    static HttpWebRequest CreateRequest(string url, string bearer)
     {
       var req = (HttpWebRequest)WebRequest.Create(url);
-      req.Method = method;
+      req.Method = "GET";
       req.Accept = "application/json";
       req.UserAgent = BrowserUA;
       req.Timeout = 15000;          // 连接/首字节
@@ -834,21 +839,10 @@ namespace Milkman
 
     static void HttpGetWithStatus(string url, string bearer, out string body, out int status)
     {
-      body = ReadResponse(CreateRequest(url, "GET", bearer), out status);
+      body = ReadResponse(CreateRequest(url, bearer), out status);
     }
 
-    static string HttpPostForm(string url, string body)
-    {
-      var req = CreateRequest(url, "POST", null);
-      req.ContentType = "application/x-www-form-urlencoded";
-      var bytes = Encoding.UTF8.GetBytes(body);
-      req.ContentLength = bytes.Length;
-      using (var s = req.GetRequestStream()) s.Write(bytes, 0, bytes.Length);
-      int status;
-      return ReadResponse(req, out status);
-    }
-
-    // 4xx/5xx 也保留响应体（如 OAuth 错误码），无 HTTP 响应的网络错误才抛出。
+    // 4xx/5xx 也保留响应体，无 HTTP 响应的网络错误才抛出。
     static string ReadResponse(HttpWebRequest req, out int status)
     {
       HttpWebResponse response;
@@ -918,7 +912,7 @@ namespace Milkman
       if (reader.Position != text.Length) throw new FormatException("Trailing JSON content");
       return value;
     }
-    // 紧凑输出：供凭据文件等程序自用场景，字符数最少
+    // 紧凑输出，供 JSON 往返校验使用
     public static string Serialize(object value)
     {
       var text = new StringBuilder();

@@ -204,7 +204,8 @@ namespace Milkman
       int axis = row.Y + AxisY;
       bool error = row.Result.Error != null, busy = row.Busy;
       string title = row.Title, action = _refresh.ActionText(row);
-      string status = SourceStatus(busy, row.Result.Error, row.Result.LastSuccess);
+      string status = !busy && row.Result.WaitingFor != null && row.Result.LastSuccess != default(DateTime)
+        ? "等待续期" : SourceStatus(busy, row.Result.Error, row.Result.LastSuccess);
 
       g.FillEllipse(row.Dot, OutlineLeft, axis - IconD / 2, IconD, IconD);
 
@@ -222,7 +223,7 @@ namespace Milkman
 
       // 标题从内容左边界起，可用空间扣掉状态占位；放不下就截断
       // 有按钮时标题最远只能到按钮左侧；无按钮时可以用到状态右端或内容右边界
-      float titleRight = action != null ? act.Left - BtnGap : (statusW > 0 ? statusRight - BtnGap - statusW : RightEdge);
+      float titleRight = statusW > 0 ? statusRight - BtnGap - statusW : (action != null ? statusRight : RightEdge);
       float titleRoom = titleRight - TitleLeft;
       DrawTextCentered(g, Fit(g, title, fontBig, titleRoom), fontBig, BrText, TitleLeft, axis);
 

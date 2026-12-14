@@ -85,10 +85,27 @@ namespace Milkman
     internal sealed class SourceRow
     {
       public readonly Func<FetchResult> Fetch;
-      public readonly string Title;
-      public readonly int Y;
+      public string Title;
+      public int Y;
       public readonly SolidBrush Dot;
-      public readonly GraphicsPath[][] Paths;
+      public GraphicsPath[][] Paths;
+      public string GptKey; // 非空时按账号和本轮发现的凭据配对，不在行内保存令牌
+      public bool Pending;
+
+      public void Place(int y)
+      {
+        if (Paths != null && y == Y) return;
+        ReleasePaths();
+        Y = y;
+        Paths = GptKey == null ? new[] { CreateBandPaths(y, 3) }
+          : new[] { CreateBandPaths(y, 1), CreateBandPaths(y, 2), CreateBandPaths(y, 3) };
+      }
+
+      public void ReleasePaths()
+      {
+        if (Paths != null) foreach (var band in Paths) foreach (var path in band) path.Dispose();
+        Paths = null;
+      }
       public FetchResult Result { get; private set; }
       public bool Busy { get; private set; }
       public bool Auto { get; private set; }
@@ -106,12 +123,18 @@ namespace Milkman
         return true;
       }
 
+      public void CancelPending() { Pending = Busy = false; }
+
       public void Apply(FetchResult result)
       {
         Busy = false;
         Auto = result.Error == null;
         if (Auto) Result = result;
-        else Result.Error = result.Error; // 保留上次成功数据和时间
+        else
+        {
+          Result.Error = result.Error; // 保留上次成功数据和时间
+          Result.WaitingFor = result.WaitingFor;
+        }
       }
     }
 
@@ -160,16 +183,17 @@ namespace Milkman
       }
     }
 
-    public MilkmanForm()
+    public MilkmanForm() : this(Config.Load()) { }
+
+    internal MilkmanForm(Config config)
     {
       _refresh = new RefreshSession(EnableNetwork, DispatchRefresh);
-      _cfg = Config.Load();
+      _cfg = config;
       _fetcher = new DataFetcher();
-      int gptTop = NextBlockTop();
-      var gptPaths = new GraphicsPath[3][];
-      for (int count = 1; count <= 3; count++) gptPaths[count - 1] = CreateBandPaths(gptTop, count);
-      _refresh.Rows.Add(new SourceRow("ChatGPT Plus", gptTop, BrAccent, gptPaths,
-        () => _fetcher.FetchGpt(_cfg.ChatGptAuthPath)));
+      // 首次取数前不打开任何 Codex/DSH 文件，先显示一个入口。
+      var initial = new SourceRow("ChatGPT", 0, BrAccent, null, null) { GptKey = "" };
+      initial.Place(BlockTop0);
+      _refresh.Rows.Add(initial);
       foreach (var account in _cfg.OpenCodeAccounts)
         AddSource("OpenCode Go", account.Name, BrAccentOff, () => _fetcher.FetchGo(account));
       var cc = _cfg.CommandCode;
@@ -220,7 +244,11 @@ namespace Milkman
       FormClosing += (s, e) => Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
 
       _refreshTimer.Interval = _cfg.RefreshSeconds * 1000;
-      _refreshTimer.Tick += (s, e) => { if (_refresh.RefreshDue()) RepaintUsage(); };
+      _refreshTimer.Tick += (s, e) =>
+      {
+        if (_refresh.RefreshDue()) RepaintUsage();
+        ScanGpt(); // 即使所有账号都在等待续期，也能发现新凭据或新增账号
+      };
       _clockTimer.Interval = 5000; // 与 DeepSeek 一致: 5s 周期重绘剩余时间
       _clockTimer.Tick += (s, e) =>
       {
@@ -252,7 +280,7 @@ namespace Milkman
     // 展开或钉住时才让自动刷新计时器工作。
     void SyncRefreshTimer()
     {
-      _refreshTimer.Enabled = VisibleToUser() && _refresh.Rows.Exists(r => r.Auto);
+      _refreshTimer.Enabled = VisibleToUser() && _refresh.Started;
     }
 
     // 长时间收起后再打开：数据可能已过期，或者进程重启后还没有任何数据。
@@ -272,6 +300,7 @@ namespace Milkman
           || (now - row.Result.LastSuccess).TotalSeconds > maxAge;
         if (stale && row.TryStart(true)) DispatchRefresh(row);
       }
+      ScanGpt();
     }
 
     static void EnableNetwork()
@@ -281,17 +310,89 @@ namespace Milkman
 
     void DispatchRefresh(SourceRow row)
     {
-      Task.Run(() =>
+      if (row.GptKey == null) FetchRow(row, row.Fetch);
+      else
       {
-        var result = row.Fetch();
-        try { BeginInvoke((Action)(() => {
-          row.Apply(result);
-          SyncRefreshTimer();
-          _clockTimer.Enabled = _refresh.HasCountdown(Program.NowUnixMs());
-          RepaintUsage();
-        })); }
-        catch (InvalidOperationException) { } // 窗口已关闭
-      });
+        row.Pending = true;
+        ScanGpt();
+      }
+    }
+
+    bool scanning;
+    async void ScanGpt()
+    {
+      if (scanning) return; // 所有账号共用一次后台读盘，不阻塞窗口或其他订阅
+      scanning = true;
+      await Task.Yield(); // 首轮派发还在枚举 Rows；即使读盘瞬间完成也要等派发结束
+      var accounts = await Task.Run(() => GptAccount.Discover(_cfg));
+      scanning = false;
+      if (IsDisposed || Disposing) return;
+      if (!VisibleToUser())
+      {
+        foreach (var row in _refresh.Rows) if (row.Pending) row.CancelPending();
+        return;
+      }
+      UpdateGptRows(accounts, (row, account) => FetchRow(row, () => _fetcher.FetchGpt(account)));
+      SyncRefreshTimer();
+      RepaintUsage();
+    }
+
+    internal void UpdateGptRows(List<GptAccount> accounts, Action<SourceRow, GptAccount> dispatch)
+    {
+      var rows = _refresh.Rows;
+      var old = rows.FindAll(r => r.GptKey != null);
+      rows.RemoveRange(0, old.Count);
+      if (accounts.Count == 0 && rows.Count == 0)
+        accounts.Add(new GptAccount { Error = "未发现订阅，请在 DSH 或 Codex 登录" });
+      int index = 0;
+      foreach (var account in accounts)
+      {
+        string key = account.Key;
+        var row = old.Find(r => r.GptKey == key);
+        bool added = row == null;
+        if (added) row = new SourceRow("", 0, BrAccent, null, null) { GptKey = key };
+        else old.Remove(row);
+        string label = account.Label;
+        if (string.IsNullOrEmpty(label) && account.Error == null) label = "账号 " + (index + 1);
+        int number;
+        if (label != null && label.StartsWith("Account ", StringComparison.Ordinal) && int.TryParse(label.Substring(8), out number))
+          label = "账号 " + number; // 在「等待续期」和重试按钮旁也要看得到编号
+        row.Title = string.IsNullOrEmpty(label) ? "ChatGPT" : "ChatGPT · " + label;
+        rows.Insert(index++, row);
+        bool pending = row.Pending;
+        row.Pending = false;
+        if (account.Error != null) { row.Apply(new FetchResult { Error = account.Error }); continue; }
+        // 普通失败仍等手动重试。401 后只检查本地，新令牌到来时恢复一次。
+        string rejected = row.Result.WaitingFor;
+        if (rejected != null && rejected == account.Fingerprint)
+        {
+          if (pending) row.CancelPending();
+          continue;
+        }
+        if (pending || ((added || rejected != null) && row.TryStart(true))) dispatch(row, account);
+      }
+      foreach (var removed in old) removed.ReleasePaths();
+      for (int i = 0; i < rows.Count; i++) rows[i].Place(BlockTop0 + i * BlockH);
+      int height = BlockTop0 + rows.Count * BlockH;
+      if (_designH == height) return;
+      _designH = height;
+      _formH = Scaled(_designH);
+      var screen = Screen.FromRectangle(monRect);
+      var anchor = ScreenLayout.AnchorTo(screen.WorkingArea, new Point(Left - monRect.Left, Top - monRect.Top),
+        new Size(Width, _formH), false);
+      SetBounds(Left, docked ? (expanded ? monRect.Top : CollapsedTop) : anchor.Y, Width, _formH);
+    }
+
+    async void FetchRow(SourceRow row, Func<FetchResult> fetch)
+    {
+      var result = await Task.Run(fetch);
+      if (IsDisposed || Disposing || !_refresh.Rows.Contains(row)) return;
+      row.Apply(result);
+      SyncRefreshTimer();
+      _clockTimer.Enabled = _refresh.HasCountdown(Program.NowUnixMs());
+      RepaintUsage();
+      // 请求期间宿主可能刚好更新了凭据。只重读一次；同一令牌不会再次发请求。
+      if (result.WaitingFor != null && VisibleToUser()) ScanGpt();
     }
 
     // ---------------- 系统级拖动 + 顶部吸附（参照 DeepSeekTimeline） ----------------

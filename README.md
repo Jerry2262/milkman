@@ -8,7 +8,7 @@ Windows 专用的 WinForms 常驻浮窗：无边框、半透明、屏幕顶部�
 
 ## 功能
 
-- **ChatGPT Plus**：按服务端返回的窗口（5h / 周 / 审查）分段展示；成功响应有其他额度窗口但暂时缺少 5h 时显示 `5h ∞`
+- **ChatGPT / Codex**：自动发现 DSH Codex 插件及 Codex CLI 的账号，每份订阅单独显示。按服务端返回的窗口（5h / 周 / 审查）分段展示；成功响应有其他额度窗口但暂时缺少 5h 时显示 `5h ∞`
 - **OpenCode Go**：支持多个账户；每个账户 5h / 周 / 月三条用量，账户级计数与其他设备一致
 - **Command Code（GOAT 等套餐）**：5h / 周两个滚动窗口加月度 credits；配置里没有这一段时整块隐藏
 - 屏幕顶部吸附 + 缓出动画 + 双击 Pin
@@ -20,7 +20,7 @@ Windows 专用的 WinForms 常驻浮窗：无边框、半透明、屏幕顶部�
 
 | 订阅 | 端点 | 凭据 |
 |---|---|---|
-| ChatGPT / Codex | `chatgpt.com/backend-api/wham/usage`（非官方） | `%USERPROFILE%\.codex\auth.json` 的 OAuth token，401 时自动刷新并写回 |
+| ChatGPT / Codex | `chatgpt.com/backend-api/wham/usage`（非官方） | 只读使用 DSH 或 Codex CLI 的访问令牌与账号 ID。登录、授权续期和凭据写入由原应用负责 |
 | OpenCode Go | `opencode.ai/zen/go/v1/usage` | `OpenCodeAccounts[].Key`（Console API key）；回退 OpenCode 1 `auth.json` 里的 `opencode-go.key` |
 | Command Code（GOAT 等套餐） | `api.commandcode.ai/alpha/billing/credits`（CLI `/usage` 用的内部接口） | `CommandCode.Key`（Studio → API keys，`user_` 开头）；套餐与月度周期另取 `/alpha/billing/subscriptions` |
 
@@ -58,6 +58,7 @@ build.bat
   ],
   "CommandCode": { "Name": "主账号", "Key": "user_..." },
   "ChatGptAuthPath": "",
+  "DshCredentialsPath": "",
   "RefreshSeconds": 60,
   "Docked": true,
   "Monitor": "\\\\.\\DISPLAY2",
@@ -67,7 +68,8 @@ build.bat
 ```
 
 - `RefreshSeconds`：刷新间隔，默认 60 秒；非正值或无法换算为计时器毫秒值的间隔回落到默认值
-- `ChatGptAuthPath`：ChatGPT/Codex 的 `auth.json` 路径；留空用 `%USERPROFILE%\.codex\auth.json`，填了只认填的那一份（可以指向 WSL 的路径，例如 `\\wsl.localhost\<发行版>\home\<用户>\.codex\auth.json`）
+- `ChatGptAuthPath`：Codex CLI 授权文件；留空用 `%USERPROFILE%\.codex\auth.json`，填了只认指定的 CLI 文件。
+- `DshCredentialsPath`：可选的 DSH 凭据文件路径。留空时，如果 `ChatGptAuthPath` 以 `\.codex\auth.json` 结尾，先查同一用户目录的 `.dsh\.credentials.yaml`（包括 WSL），再查 Windows 的 `%USERPROFILE%\.dsh\.credentials.yaml`。指定后只查这个 DSH 文件。仅在 WSL 使用 DSH 时，可填 `\\wsl.localhost\<发行版>\home\<用户>\.dsh\.credentials.yaml`，写进 JSON 时每个 `\` 要写成 `\\`。无需另外登录 CLI。
 - `OpenCodeAccounts`：账户列表，每个账户在浮窗中是一个三行区块；留空数组 `[]` 会隐藏 OpenCode Go 区块
 - `Name`：显示名称
 - `Key`：OpenCode Go 的 API key（Console → Account › Personal API keys，`oc_sk_` 开头）。OpenCode 2 把凭据存进本地数据库、不再更新 `auth.json`，所以推荐直接填这里
@@ -96,12 +98,12 @@ build.bat
 - **换 Go key**：在 Console 重新创建后更新 `config.json` 里的 `Key`，重启浮窗生效（配置只在启动时读取）
 - **换 Command Code key**：Studio 重新生成后更新 `CommandCode.Key`，重启浮窗生效
 - **OpenCode 1 用户**：把 `AuthPath` 指向 `auth.json` 即可，不需要 `Key`
-- **ChatGPT token**：收到 401 后先重读同一份凭据，优先使用已更新的令牌；仍需刷新时，轮换出的令牌通过同目录私有临时文件替换原文件。使用 WSL 路径时，浮窗会调用对应发行版设置临时文件权限。与 Codex CLI 共用凭据时，两者同时向服务端刷新仍可能冲突
-- **重新登录**：显示 `刷新失败: refresh_token_reused` 说明这份 `auth.json` 里的 `refresh_token` 已被用掉，只能用 Codex CLI 重新登录（`codex login`）生成新凭证；多台机器别共用同一份 `auth.json`，否则谁先刷新谁就把对方顶掉
+- **增删 ChatGPT 账号**：在 DSH 的「设置 → Codex 订阅 → 开始」中操作即可。首次取数、每次展开和可见时的刷新周期都会重新发现账号，包括未切换到的账号。重复登录的同一订阅只查一次，优先使用有效的 DSH 凭据。当前支持 DSH Codex 订阅插件 3.3.0 写出的 v1 块格式，不支持任意手写 YAML。
+- **等待续期**：已过期的访问令牌不发请求。收到 401 时重读本地凭据；令牌未变时只在本地检查，不向服务端反复重试。保留上次成功数据，原应用更新令牌后自动恢复；也可点「重试」立即检查。原应用没有续期时，请在对应应用中检查登录状态。Milkman 不调用 OAuth 续期接口、不写授权文件、不切换当前账号。
 
 ## 启动开销与回归检查
 
-JSON 读写使用 [Core.cs](<Core.cs>) 中的轻量值树实现，不加载 ASP.NET 序列化组件。配置已明确账户列表时不再探测默认认证路径；自启注册表值未变化时不重复写入。首次取数（点「获取用量」，或吸附状态下第一次展开）之前，不初始化网络 TLS、不发用量请求、不启动定时刷新或倒计时重绘。吸附静止时每 100 ms 检查一次鼠标位置，滑动动画保持 30 ms 步进。收起成 5 px 提示条期间定时刷新停表，不会在没人看的时候持续联网。
+JSON 读写使用 [Core.cs](<Core.cs>) 中的轻量值树实现，不加载 ASP.NET 序列化组件。配置已明确 Go 账户列表时不再探测 Go 默认认证路径；自启注册表值未变化时不重复写入。首次取数（点「获取用量」，或吸附状态下第一次展开）之前，不初始化网络 TLS、不发用量请求、不启动定时刷新或倒计时重绘。吸附静止时每 100 ms 检查一次鼠标位置，滑动动画保持 30 ms 步进。收起成 5 px 提示条期间定时刷新停表，不会在没人看的时候持续联网。
 
 在 Windows 中运行：
 
@@ -109,7 +111,7 @@ JSON 读写使用 [Core.cs](<Core.cs>) 中的轻量值树实现，不加载 ASP.
 tests\run.bat
 ```
 
-[JsonRegression.cs](<tests/JsonRegression.cs>) 使用合成数据检查配置兼容性（含空值回落、账户 null 过滤）、授权 JSON 未知字段与数字精度、非法输入、并发读写、`last_refresh` 的 RFC3339 时间戳格式、各来源的首次取数与失败重试状态、版式对齐规则，以及与原序列化器的差分结果；不读取真实认证文件、不请求 API。测试程序才会引用旧序列化组件作为对照，正式程序不依赖它。
+[JsonRegression.cs](<tests/JsonRegression.cs>) 使用合成数据检查配置兼容性（含空值回落、账户 null 过滤）、授权 JSON 未知字段与数字精度、非法输入、并发读写、DSH 多账号发现、去重、只读查询与续期后恢复、各来源的首次取数与失败重试状态、版式对齐规则，以及与原序列化器的差分结果；不读取真实认证文件、不请求 API。测试程序才会引用旧序列化组件作为对照，正式程序不依赖它。
 
 界面改动可以先用 [StateShots.cs](<tests/StateShots.cs>) 离屏渲染各个状态再上桌面确认，它不显示窗口、不请求网络。除了启动、获取中、成功、失败、部分失败，还覆盖了段数 1/3、超长账户名、超长错误原因、满额与无穷占位这些边界：
 

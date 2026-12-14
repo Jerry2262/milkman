@@ -27,47 +27,101 @@ static class JsonRegression
         if (a is string || b is string || a is bool || b is bool) return a.Equals(b);
         return Convert.ToDecimal(a,CultureInfo.InvariantCulture) == Convert.ToDecimal(b,CultureInfo.InvariantCulture);
     }
-    static void CheckAuthRefresh() {
-        var core=typeof(DataFetcher).GetMethod("FetchGptCore", BindingFlags.NonPublic|BindingFlags.Instance);
+    static void CheckGptAccounts() {
         string root=Environment.GetEnvironmentVariable("MILKMAN_AUTH_TEST_ROOT");
         if (string.IsNullOrEmpty(root)) root=System.IO.Path.GetTempPath();
         string dir=System.IO.Path.Combine(root,"Milkman 凭据-"+Guid.NewGuid().ToString("N"));
         System.IO.Directory.CreateDirectory(dir);
         string path=System.IO.Path.Combine(dir,"auth.json");
-        const string oldAuth="{\"tokens\":{\"access_token\":\"at1\",\"refresh_token\":\"rt1\"},\"label\":\"个人\"}";
-        const string cliAuth="{\"tokens\":{\"access_token\":\"cli-at\",\"refresh_token\":\"cli-rt\"}}";
+        string dsh=System.IO.Path.Combine(dir,".credentials.yaml");
+        var cfg=new Config { ChatGptAuthPath=path, DshCredentialsPath=dsh };
+        const string cli="{\"tokens\":{\"account_id\":\"A\",\"access_token\":\"cli\",\"refresh_token\":\"unchanged\"}}";
         const string usage="{\"rate_limit\":{\"primary_window\":{\"limit_window_seconds\":604800,\"used_percent\":10}}}";
-        const string rotated="{\"access_token\":\"at2\",\"refresh_token\":\"rt2\"}";
+        const string yaml=@"version: 1
+refs:
+  OPENAI_CODEX_SUBSCRIPTION_OAUTH: ignored
+records:
+  codex-subscription/accounts:
+    kind: grant
+    payload:
+      version: 1
+      activeId: first
+      accounts:
+        - id: first
+          label: '主号'
+          credential:
+            type: oauth
+            access: first-access
+            refresh: do-not-use
+            expires: 4102444800000
+            accountId: A
+        - id: second
+          label: ""副号""
+          credential:
+            type: oauth
+            accountId: B
+            access: second-access
+            expires: 1000
+  unrelated/accounts:
+    payload:
+      accounts:
+        - id: other
+          credential:
+            access: other-secret";
         try {
-            System.IO.File.WriteAllText(path,oldAuth);
-            Func<string,string> cliWon=at => {
-                if (at=="at1") { System.IO.File.WriteAllText(path,cliAuth); return null; }
-                Check(at=="cli-at","reuse newer CLI access token");
-                return usage;
-            };
-            Func<string,string> noRefresh=rt => { throw new Exception("must not refresh an obsolete token"); };
-            core.Invoke(new DataFetcher(),new object[]{new FetchResult(),path,cliWon,noRefresh});
-            Check(System.IO.File.ReadAllText(path)==cliAuth,"clean read of newer credentials does not rewrite the file");
-
-            System.IO.File.WriteAllText(path,oldAuth);
-            Func<string,string> afterRefresh=at => at=="at2" ? usage : null;
-            Func<string,string> refresh=rt => { Check(rt=="rt1","refresh uses current token"); return rotated; };
-            core.Invoke(new DataFetcher(),new object[]{new FetchResult(),path,afterRefresh,refresh});
-            byte[] savedAuth=System.IO.File.ReadAllBytes(path);
-            string savedText=System.Text.Encoding.UTF8.GetString(savedAuth);
-            Check(savedText.Contains("\"refresh_token\":\"rt2\""),"rotated token reaches disk");
-            Check(savedAuth[0]=='{' && savedText.Contains("\"label\":\"个人\""),"auth rewrite preserves UTF-8 without BOM");
-
-            System.IO.File.WriteAllText(path,oldAuth);
-            Func<string,string> concurrentWrite=rt => { System.IO.File.WriteAllText(path,cliAuth); return rotated; };
-            // 刷新期间凭据被别的进程改写：不覆盖对方（可能刚轮换出有效 RT），
-            // 但要用本次拿到的 access_token 把请求完成，而不是让用户看到错误。
-            bool completed=false;
-            try { core.Invoke(new DataFetcher(),new object[]{new FetchResult(),path,afterRefresh,concurrentWrite}); completed=true; }
-            catch (TargetInvocationException) { completed=false; }
-            Check(completed,"concurrent credential update still completes the request");
-            Check(System.IO.File.ReadAllText(path)==cliAuth,"refresh does not overwrite an observed concurrent credential update");
-            Check(System.IO.Directory.GetFileSystemEntries(dir).Length==1,"refresh leaves no temporary credential file");
+            System.IO.File.WriteAllText(path,cli);
+            System.IO.File.WriteAllText(dsh,yaml);
+            var a=GptAccount.Discover(cfg);
+            Check(a.Count==2 && a[0].Access=="first-access" && a[0].AccountId=="A" && a[0].Label=="主号", "DSH wins over duplicate CLI and ignores other records");
+            Check(a[1].Label=="副号" && a[1].Expired && a[1].AccountId=="B", "inactive account has independent expiry and identity");
+            int calls=0;
+            var fetcher=new DataFetcher();
+            Func<GptAccount,string> get=account=>{calls++; return account.Access=="renewed" ? usage : null;};
+            var expired=fetcher.FetchGpt(a[1],get);
+            Check(calls==0 && expired.WaitingFor==a[1].Fingerprint, "skip expired token without network");
+            var rejected=fetcher.FetchGpt(a[0],get);
+            Check(calls==1 && rejected.WaitingFor==a[0].Fingerprint && rejected.Error.Contains("DSH"), "401 waits for owner instead of refreshing");
+            Check(System.IO.File.ReadAllText(path)==cli && System.IO.File.ReadAllText(dsh)==yaml && System.IO.Directory.GetFiles(dir).Length==2, "credentials remain untouched");
+            System.IO.File.WriteAllText(dsh,yaml.Replace("first-access","renewed"));
+            var current=GptAccount.Discover(cfg);
+            Check(current[0].Key==a[0].Key && current[0].Fingerprint!=rejected.WaitingFor && current[1].Fingerprint==expired.WaitingFor, "detect only changed access token");
+            Check(fetcher.FetchGpt(current[0],get).Windows.Count==2 && calls==2,"recover after host renewal");
+            // 直接驱动真实行调度，用合成查询验证等待、恢复、增删与重排。
+            using (var form = new MilkmanForm(new Config { CommandCode = new CommandCodeConfig() })) {
+                var session = (MilkmanForm.RefreshSession)typeof(MilkmanForm).GetField("_refresh",BindingFlags.Instance|BindingFlags.NonPublic).GetValue(form);
+                var cc = session.Rows[1];
+                var queued = new List<string>();
+                Action<MilkmanForm.SourceRow,GptAccount> dispatch=(row,account)=>{
+                    queued.Add(account.AccountId);
+                    row.Apply(fetcher.FetchGpt(account,get));
+                };
+                form.UpdateGptRows(a,dispatch);
+                Check(queued.Count==2 && calls==3 && session.Rows[2]==cc && cc.Y==164,"one row per account, even with all waiting");
+                var first=session.Rows[0];
+                form.UpdateGptRows(a,dispatch);
+                Check(queued.Count==2 && calls==3 && !first.Auto,"no more requests for the rejected or expired token");
+                form.UpdateGptRows(current,dispatch);
+                Check(queued.Count==3 && queued[2]=="A" && calls==4 && first.Auto && first.Result.WaitingFor==null,"only renewed account automatically resumes");
+                var cached=first.Result;
+                first.Apply(rejected);
+                Check(first.Result==cached && cached.Windows.Count==2 && cached.WaitingFor!=null,"waiting preserves last good quota");
+                form.UpdateGptRows(new List<GptAccount>{current[1]},dispatch);
+                Check(session.Rows.Count==2 && session.Rows[0].Y==12 && session.Rows[1]==cc && cc.Y==88 && queued.Count==3,"removal keeps independent rows and reflows following blocks");
+                form.UpdateGptRows(new List<GptAccount>(),dispatch);
+                Check(session.Rows.Count==1 && session.Rows[0]==cc && cc.Y==12,"last GPT logout hides only GPT");
+                form.UpdateGptRows(current,dispatch);
+                Check(session.Rows.Count==3 && queued.Count==5 && calls==5,"new logins appear on the next scan");
+            }
+            System.IO.File.WriteAllText(dsh,yaml.Replace("4102444800000","1000"));
+            Check(GptAccount.Discover(cfg)[0].Access=="cli", "prefer unexpired duplicate");
+            System.IO.File.WriteAllText(dsh,yaml.Replace("access: first-access","access: |"));
+            var invalid=GptAccount.Discover(cfg);
+            Check(invalid.Count==2 && invalid[0].Error!=null && !invalid[0].Error.Contains("do-not-use") && invalid[1].Access=="cli", "malformed file does not leak or block CLI");
+            System.IO.File.WriteAllText(dsh,"version: 1\nrecords: {}\n");
+            Check(GptAccount.Discover(cfg).Count==1, "DSH logout removes accounts");
+            System.IO.File.WriteAllText(path,"{\"tokens\":{\"access_token\":\"a.eyJleHAiOjF9.b\"}}");
+            Check(GptAccount.Discover(cfg)[0].Expired,"CLI JWT expired");
+            Check(cfg.SaveTo(System.IO.Path.Combine(dir,"config.json")) && Config.Parse(System.IO.File.ReadAllText(System.IO.Path.Combine(dir,"config.json"))).DshCredentialsPath==dsh,"DSH path persists");
         } finally { System.IO.Directory.Delete(dir,true); }
     }
     static void CheckRefreshRows() {
@@ -193,7 +247,7 @@ static class JsonRegression
             Check(text.Contains("\n  \"OpenCodeAccounts\""),"config indents top-level keys");
             Check(text.IndexOf("\"OpenCodeAccounts\"") < text.IndexOf("\"Monitor\""),"human-edited fields come before machine-maintained layout state");
 
-            // 凭据文件仍须紧凑：同一份 JSON 的紧凑序列化不含换行
+            // 同一份 JSON 的紧凑序列化不含换行
             string compact=Write(new Dictionary<string,object>{{"a",1},{"b","x"}});
             Check(!compact.Contains("\n"),"credential files stay compact");
             Check(compact=="{\"a\":1,\"b\":\"x\"}","compact form keeps the single-line shape");
@@ -295,29 +349,12 @@ static class JsonRegression
         Check(emptyUsageRejected, "GPT must not report success without usable windows");
 
         var whamResponse=typeof(DataFetcher).GetMethod("WhamResponse", Private);
-        Check(whamResponse.Invoke(null,new object[]{"",401})==null,"unauthorized enters token refresh");
+        Check(whamResponse.Invoke(null,new object[]{"",401})==null,"unauthorized signals waiting for a new credential");
         bool rateLimitRejected = false;
         try { whamResponse.Invoke(null,new object[]{"{\"error\":\"rate limited\"}",429}); }
         catch (TargetInvocationException e) { rateLimitRejected = e.InnerException.Message.EndsWith("429"); }
         Check(rateLimitRejected,"rate limiting preserves status without refreshing the token");
-        CheckAuthRefresh();
-        // 刷新响应里的 token 成对轮换：refresh_token/id_token 必须一起写回，否则下次刷新被 reused 拒绝
-        var parseRefresh=typeof(DataFetcher).GetMethod("ParseRefresh", Private);
-        var applyRefresh=typeof(DataFetcher).GetMethod("ApplyRefresh", Private);
-        var stored=Map(Map(Read("{\"tokens\":{\"access_token\":\"at1\",\"refresh_token\":\"rt1\",\"id_token\":\"idt1\",\"account_id\":\"acc\"},\"OPENAI_API_KEY\":null}"))["tokens"]);
-        applyRefresh.Invoke(null,new object[]{stored,parseRefresh.Invoke(null,new object[]{"{\"access_token\":\"at2\",\"refresh_token\":\"rt2\",\"id_token\":\"idt2\",\"expires_in\":3600}"})});
-        Check((string)stored["access_token"]=="at2" && (string)stored["refresh_token"]=="rt2" && (string)stored["id_token"]=="idt2","persist rotated refresh token");
-        Check((string)stored["account_id"]=="acc","keep unrelated token fields");
-        applyRefresh.Invoke(null,new object[]{stored,parseRefresh.Invoke(null,new object[]{"{\"access_token\":\"at3\"}"})});
-        Check((string)stored["refresh_token"]=="rt2" && (string)stored["id_token"]=="idt2","keep rotated tokens when response omits them");
-        string reused="";
-        try { parseRefresh.Invoke(null,new object[]{"{\"error\":{\"message\":\"used\",\"type\":\"invalid_request_error\",\"code\":\"refresh_token_reused\"}}"}); }
-        catch (TargetInvocationException e) { reused=e.InnerException.Message; }
-        Check(reused=="刷新失败: refresh_token_reused","refresh error code surfaces");
-        bool missingAccessRejected = false;
-        try { parseRefresh.Invoke(null, new object[]{"{\"refresh_token\":\"rt2\"}"}); }
-        catch (TargetInvocationException e) { missingAccessRejected = e.InnerException.Message.EndsWith("无 access_token"); }
-        Check(missingAccessRejected, "token rotation cannot succeed without an access token");
+        CheckGptAccounts();
 
         // 代表不同语法边界：截断、非标准数字、分隔符、键、尾部内容与字符串转义。
         foreach (string invalid in new[] { "", "NaN", "+1", "01", "1.", "1e+", "[1,]", "{\"a\":1,}", "[true false]", "{a:1}", "{}x", "\"\\x20\"", "\"\\u12xz\"", "\"a\nb\"" }) {
@@ -350,10 +387,6 @@ static class JsonRegression
         Check(oldPixels.Monitor=="" && oldPixels.OffsetX==-1 && oldPixels.OffsetY==-1 && oldPixels.Docked,"legacy pixel coordinates are dropped in favour of the anchor model");
         var nullAccounts=Config.Parse("{\"OpenCodeAccounts\":[null,{\"Name\":\"only\"}]}");
         Check(nullAccounts.OpenCodeAccounts.Count==1 && nullAccounts.OpenCodeAccounts[0].Name=="only","null account entries ignored");
-        string stampText=Program.NowRfc3339();
-        DateTimeOffset stamp;
-        Check(stampText.Length==30 && stampText.EndsWith("Z")
-          && DateTimeOffset.TryParse(stampText,CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind,out stamp),"last_refresh RFC3339 format");
         string config="{\"Monitor\":\"\\\\\\\\.\\\\DISPLAY2\",\"OffsetX\":42,\"OffsetY\":-1080,\"DOCKED\":true,\"RefreshSeconds\":90,\"ChatGptAuthPath\":\"C:\\\\fixture\\\\codex\\\\auth.json\",\"OpenCodeAccounts\":[{\"name\":\"测试🥛\",\"Key\":\"fixture-key\",\"AuthPath\":\"C:\\\\fixture\\\\auth.json\"}]}";
         var cfg=Config.Parse(config);
         Check(cfg.Monitor=="\\\\.\\DISPLAY2" && cfg.OffsetX==42 && cfg.OffsetY==-1080 && cfg.Docked && cfg.RefreshSeconds==90,"config numbers and case insensitive fields");

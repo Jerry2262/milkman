@@ -33,16 +33,30 @@ static class StateShots
         Shot(outDir, "09-long-error", FillLongError);
         Shot(outDir, "10-extremes", FillExtremes);
         Shot(outDir, "11-stale-error", FillStaleError);
+        Shot(outDir, "12-dsh-accounts", FillSuccess, true);
         Console.WriteLine("done");
     }
 
-    static void Shot(string dir, string name, Action<object, List<object>> setup)
+    static void Shot(string dir, string name, Action<object, List<object>> setup, bool multi = false)
     {
-        using (var form = new MilkmanForm())
+        var cfg = new Config { CommandCode = new CommandCodeConfig { Name = "GOAT" } };
+        cfg.OpenCodeAccounts.Add(new OpenCodeAccountConfig { Name = "个人" });
+        using (var form = new MilkmanForm(cfg))
         {
             object session = typeof(MilkmanForm).GetField("_refresh", Priv).GetValue(form);
             List<object> rows = Rows(session);
             if (setup != null) setup(session, rows);
+            if (multi)
+            {
+                form.UpdateGptRows(new List<GptAccount> {
+                    new GptAccount { Label = "Account 1", AccountId = "A" },
+                    new GptAccount { Label = "Account 2", AccountId = "B" }
+                }, (row, account) => {
+                    row.Apply(Sample(0));
+                    if (account.AccountId == "B") row.Apply(new FetchResult { Error = "等待 DSH 更新凭据", WaitingFor = "fixture" });
+                });
+                rows = Rows(session);
+            }
 
             typeof(MilkmanForm).GetMethod("ApplyScale", Priv).Invoke(form, null);
             int designH = (int)typeof(MilkmanForm).GetField("_designH", Priv).GetValue(form);
