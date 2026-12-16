@@ -24,21 +24,22 @@ tests\run.bat
 # 数据目录靠 MILKMAN_DATA_DIR 隔离，不碰真实配置；会短暂改写自启项，结束时还原）
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\scenarios.ps1 -OutDir %TEMP%\milkman-scn
 
-# 从 WSL 手动编译（/out 的目录须已存在；源码路径用 wslpath 转换）
-/mnt/c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe /nologo /target:winexe /platform:anycpu \
-  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll \
-  /codepage:65001 /win32icon:"$(wslpath -w app.ico)" /out:"C:\Users\<user>\AppData\Local\Milkman\Milkman.exe" \
-  "$(wslpath -w Layout.cs)" "$(wslpath -w Core.cs)" "$(wslpath -w Ui.cs)" "$(wslpath -w Form.cs)"
+# WSL 中构建完整 EXE（需要 VS 2022 C++ Build Tools + Windows SDK，可传 Windows 输出目录）
+/mnt/c/Windows/System32/cmd.exe /d /c "$(wslpath -w build.bat)"
+
+# 改动启动路径时，在 Windows 桌面运行打包验收（合成配置，会短暂移动鼠标）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\startup.ps1 -Runs 9
 
 # 重启浮窗（编译后验证）
 powershell.exe -NoProfile -Command "Stop-Process -Name Milkman -Force -ErrorAction SilentlyContinue"
 powershell.exe -NoProfile -Command 'Start-Process "$env:LOCALAPPDATA\Milkman\Milkman.exe"'
 ```
 
-## 架构（四个源文件，编译成一个 EXE）
+## 架构（原生入口 + 四个 C# 文件，编译为单个 x64 EXE）
 
+- `Startup.cpp` — 维护 HKCU Run 自启项（设置 `MILKMAN_DATA_DIR` 时跳过），设置进程 DPI 感知。只从小型 UTF-8 配置读吸附位置，按 `ScreenLayout` 的屏幕资格和 520/144 缩放显示 5px 原生条，等待鼠标消息，不轮询。首次悬停后在同一 STA 线程加载 `Milkman.rc` 内嵌的托管入口；不能恢复吸附时直接加载。修改位置字段或提示条几何时须同步原生路径和 `tests/startup.ps1`。
 - `Layout.cs` — 布局几何的纯函数：显示器识别 `FindScreen`、DPI 换算 `Scaled/ToDesign`、吸附资格 `CanDock`、锚点定位 `AnchorTo`。不持有窗口状态，可独立验证。
-- `Core.cs` — 入口 `Program`、`Config`、数据模型、`DataFetcher`、`Json`、`AutoStart`。
+- `Core.cs` — 托管入口 `Program`、`Config`、数据模型、`DataFetcher`、`Json`。
 - `Ui.cs` — 版式常量、内容文案、排版与自绘（含段宽 `Segment/SegmentIn`、注脚/标题的宽度取舍）。配色与字体主体在 `Form.cs`，窗口与控件的坐标也在 `Form.cs`。
 - `Form.cs` — 窗口行为、`WndProc`、拖拽吸附、刷新调度、位置持久化。绘制部分由 `Ui.cs` 以 partial 类补全。
 
@@ -57,7 +58,7 @@ powershell.exe -NoProfile -Command 'Start-Process "$env:LOCALAPPDATA\Milkman\Mil
   - 多屏：位置状态是「显示器设备名 + 相对该屏的偏移」（`Config.Monitor/OffsetX/OffsetY`），不是绝对像素。换屏、改分辨率走 `OnDisplayChanged → ApplyLayout`，改缩放走 `WM_DPICHANGED` 的建议矩形，不做逐屏特判；`monRect` 可能为负坐标屏。吸附资格由 `CanDock` 判定：顶边外侧还有屏幕覆盖时不吸附，否则收起的浮窗会压到相邻屏。
   - DPI：几何常量与字号共用 144 基准，`_scale = dpi / 144`。**两者必须同乘同除**——只改字号或只改几何会让文字与版面比例失衡。文字按物理像素绘制并绕开画布缩放（`DrawText`），否则字形微调被压缩变换破坏。
   - 跨屏重排：`WM_DPICHANGED` 必须按 `lParam` 给出的建议矩形，用**一次** `SetWindowPos` 完成，不要在消息里再自行推导锚点；否则尺寸变化与位置推导互相反馈，拖动跨屏会来回闪动。
-- `Json` / `AutoStart`（在 `Core.cs`）— 标准 JSON 读写（保留未知授权字段的数字词法，避免装载 ASP.NET）、自启注册表维护。改动 `Json` / `Config` / 响应解析后必须跑 `tests\run.bat`（仅合成数据）。
+- `Json`（在 `Core.cs`）— 标准 JSON 读写（保留未知授权字段的数字词法，避免装载 ASP.NET）。改动 `Json` / `Config` / 响应解析后必须跑 `tests\run.bat`（仅合成数据）。
 
 ## 已知坑（改动前必读）
 

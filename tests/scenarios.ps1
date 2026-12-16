@@ -120,7 +120,9 @@ function Stop-App($app) {
 
 # 当前真实配置，作为「用户已配置好」的场景输入
 $realConfig = Join-Path $savedLocal "Milkman\config.json"
-$cfgConfigured = if (Test-Path $realConfig) { Get-Content -Raw $realConfig } else { "{}" }
+$cfgConfigured = if (Test-Path $realConfig) { Get-Content -Raw -Encoding UTF8 $realConfig } else { "{}" }
+# 场景 2–5 的按钮只在完整浮窗上，自启提示条由场景 6 单独验收。
+$cfgConfigured = $cfgConfigured -replace '"Docked"\s*:\s*true', '"Docked": false'
 
 # 失败态：把密钥换成无效值，让服务端真的拒绝，走真实错误路径。
 # 配置可能是紧凑格式也可能是缩进格式，冒号两侧允许空白，否则替换会静默失效。
@@ -176,12 +178,15 @@ try {
   $r = New-Object Win+RECT; [void][Win]::GetWindowRect($app.Hwnd, [ref]$r)
   $mon = [System.Windows.Forms.Screen]::FromHandle($app.Hwnd).Bounds
   Write-Output ("  收起检查: 窗口顶={0} 屏幕顶={1} 露出高度={2}" -f $r.T, $mon.Top, ($r.B - $mon.Top))
-  if ($r.T -ge $mon.Top) { throw "吸附场景失败：窗口没有收起到屏幕外" }
+  if ($r.B -ne $mon.Top + 5) { throw "吸附场景失败：提示条露出高度不是 5px" }
   Save-Shot $app.Hwnd "06-docked-collapsed"
 
   # 鼠标移到提示条上展开
   [void][Win]::SetCursorPos([int](($r.L + $r.R) / 2), ($mon.Top + 2))
   Start-Sleep -Seconds 2
+  # 原生条交接给同进程中的 WinForms，窗口句柄会变化。
+  $app.Hwnd = Get-AppWindow $app.Proc.Id
+  if ($app.Hwnd -eq [IntPtr]::Zero) { throw "未找到展开后的浮窗" }
   $r2 = New-Object Win+RECT; [void][Win]::GetWindowRect($app.Hwnd, [ref]$r2)
   Write-Output ("  展开检查: 窗口顶={0} 屏幕顶={1}" -f $r2.T, $mon.Top)
   if ($r2.T -ne $mon.Top) { throw "吸附场景失败：鼠标移上去窗口没有展开" }

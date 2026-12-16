@@ -7,7 +7,6 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Text;
-using Microsoft.Win32;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -18,10 +17,9 @@ namespace Milkman
     [STAThread]
     static void Main()
     {
-      NativeMethods.EnablePerMonitorDpi(); // 每屏 DPI 原生渲染，避免被系统位图拉伸
+      // 原生入口已在创建提示条前设置进程 DPI 感知并维护自启项。
       Application.EnableVisualStyles();
       Application.SetCompatibleTextRenderingDefault(false);
-      AutoStart.Ensure(); // 固定开机自启；每次启动同时刷新注册表中的 exe 路径
       Application.Run(new MilkmanForm());
     }
 
@@ -44,12 +42,6 @@ namespace Milkman
   static class NativeMethods
   {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern bool SetProcessDpiAwarenessContext(IntPtr context);
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern bool SetProcessDPIAware();
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern IntPtr MonitorFromPoint(POINT pt, int flags);
 
     [System.Runtime.InteropServices.DllImport("shcore.dll")]
@@ -57,14 +49,6 @@ namespace Milkman
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     public struct POINT { public int X, Y; }
-
-    // PER_MONITOR_AWARE_V2 = -4：窗口按所在显示器自己的缩放渲染（Win10 1703+），
-    // 系统不再把它当位图缩放，多屏混合 DPI 时既不模糊也不会尺寸错位。
-    public static void EnablePerMonitorDpi()
-    {
-      try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch { }
-      try { SetProcessDPIAware(); } catch { } // 旧系统退化为系统级感知
-    }
 
     // 目标显示器区域的实际 DPI；取不到按 96(100%) 处理
     public static int DpiOf(Rectangle bounds)
@@ -878,25 +862,6 @@ namespace Milkman
         text.Append(buffer, 0, read);
       }
       return text.ToString();
-    }
-  }
-
-  static class AutoStart
-  {
-    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    const string Name = "Milkman";
-
-    public static void Ensure()
-    {
-      try
-      {
-        string value = "\"" + Application.ExecutablePath + "\"";
-        using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
-          if (k != null && string.Equals(k.GetValue(Name) as string, value, StringComparison.Ordinal)) return;
-        using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
-          k.SetValue(Name, value, RegistryValueKind.String);
-      }
-      catch { }
     }
   }
 

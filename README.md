@@ -4,7 +4,7 @@
 
 ![界面预览](docs/screenshot.png)
 
-Windows 专用的 WinForms 常驻浮窗：无边框、半透明、屏幕顶部吸附，鼠标靠近展开，双击钉住。源码按职责分成 [Layout.cs](Layout.cs)（布局几何）、[Core.cs](Core.cs)（配置与取数）、[Ui.cs](Ui.cs)（版式与自绘）、[Form.cs](Form.cs)（窗口行为）四个文件，编译产物仍是单个 EXE，用系统自带的 `csc.exe` 编译，不依赖 SDK 或第三方包。
+Windows 常驻浮窗：无边框、半透明、屏幕顶部吸附，鼠标靠近展开，双击钉住。吸附启动时只显示 Win32 提示条，首次悬停才加载完整的 WinForms 浮窗。程序打包为单个 EXE。
 
 ## 功能
 
@@ -26,10 +26,11 @@ Windows 专用的 WinForms 常驻浮窗：无边框、半透明、屏幕顶部�
 
 ## 系统要求
 
-- Windows 10 / 11
-- .NET Framework 4.x（系统自带，无需安装 SDK）
+- Windows 10 / 11 x64，使用系统自带的 .NET Framework 4.x
 
 ## 编译与运行
+
+构建需要 Visual Studio 2022 Build Tools 的「使用 C++ 的桌面开发」工作负载及 Windows SDK。运行时无需安装编译工具。先退出正在运行的 Milkman，再执行：
 
 ```bat
 build.bat
@@ -39,12 +40,10 @@ build.bat
 
 程序与窗口使用内嵌的多尺寸图标，无需额外携带图标文件。图标源文件为 [app.svg](<app.svg>)，编译使用 [app.ico](<app.ico>)。
 
-在 WSL 中手动编译（`/out` 必须是 Windows 本地路径，不能是 `\\wsl.localhost\...`）：
+在 WSL 中调用同一个构建脚本（可选参数为 Windows 输出目录）：
 
 ```bash
-/mnt/c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe /nologo /target:winexe /platform:anycpu \
-  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll \
-  /codepage:65001 /win32icon:"$(wslpath -w app.ico)" /out:"C:\path\to\Milkman.exe" "$(wslpath -w Layout.cs)" "$(wslpath -w Core.cs)" "$(wslpath -w Ui.cs)" "$(wslpath -w Form.cs)"
+/mnt/c/Windows/System32/cmd.exe /d /c "$(wslpath -w build.bat)"
 ```
 
 ## 配置
@@ -103,7 +102,17 @@ build.bat
 
 ## 启动开销与回归检查
 
-JSON 读写使用 [Core.cs](<Core.cs>) 中的轻量值树实现，不加载 ASP.NET 序列化组件。配置已明确 Go 账户列表时不再探测 Go 默认认证路径；自启注册表值未变化时不重复写入。首次取数（点「获取用量」，或吸附状态下第一次展开）之前，不初始化网络 TLS、不发用量请求、不启动定时刷新或倒计时重绘。吸附静止时每 100 ms 检查一次鼠标位置，滑动动画保持 30 ms 步进。收起成 5 px 提示条期间定时刷新停表，不会在没人看的时候持续联网。
+[原生入口](<Startup.cpp>) 恢复吸附位置后，只显示 5 像素高的提示条，等待鼠标消息。首次悬停时才在同一进程加载内嵌的 .NET 浮窗，第一次展开会稍慢。未吸附、找不到目标显示器、无法安全吸附或配置超出快速读取范围（16 KiB 及以上）时，直接由完整浮窗处理。自启注册表值没变化时不重复写入。
+
+完整浮窗从 [Core.cs](<Core.cs>) 读取订阅配置，首次取数前不初始化网络 TLS、不发用量请求。吸附静止时每 100 ms 检查一次鼠标位置，滑动动画保持 30 ms 步进。收起后暂停定时取数。
+
+用合成配置测试打包后的 EXE（会短暂移动鼠标）：
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\startup.ps1 -Runs 9
+```
+
+[启动检查](<tests/startup.ps1>) 验证首次悬停前未加载 CLR、展开交接、收起和位置回退。重复启动的进程读写量受系统缓存影响；Windows 的启动影响评级请在重启登录后查看。
 
 在 Windows 中运行：
 
